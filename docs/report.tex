@@ -1,0 +1,588 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{fontspec}            % XeLaTeX, Latin Modern (default)
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\newcommand{\repourl}{https://github.com/lakshyasajnani12/smart-dust-suppression}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,fit,calc,backgrounds}
+\usepackage[american voltages,european resistors]{circuitikz}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{Air Quality Monitoring + Smart Dust Suppression}
+\fancyhead[R]{Project report}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\lstset{basicstyle=\ttfamily\small,frame=single,rulecolor=\color{black!25},
+        backgroundcolor=\color{black!3},columns=fullflexible,breaklines=true}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\ohm}{\ensuremath{\Omega}}
+
+% Diagram styles (same look as the team's other reports)
+\tikzset{
+  >={Stealth[length=2mm]},
+  bx/.style={draw,rounded corners=2pt,align=center,font=\small,inner sep=4pt,minimum height=0.9cm},
+  sens/.style={bx,fill=black!6},
+  mcu/.style={bx,fill=teal!10},
+  outp/.style={bx,fill=orange!12},
+  disp/.style={bx,fill=violet!10},
+  lbl/.style={font=\scriptsize,align=center},
+  grp/.style={draw,dashed,rounded corners=3pt,inner sep=5pt},
+  dec/.style={draw,diamond,aspect=2.6,align=center,font=\small,inner sep=2.5pt,fill=teal!6},
+}
+
+\begin{document}
+
+% =====================================================================
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\huge\bfseries Air Quality Monitoring +\\[4pt] Smart Dust Suppression\par}
+\vspace{0.8cm}
+{\normalsize A Dust-versus-Smoke Detecting Mist Controller for Construction-Site Dust Control\\
+on the Renesas RA6E2 (QuickConnect Beginner's Kit) with an Ultrasonic Mist Maker\par}
+\vspace{1.6cm}
+{Project report\par}
+\vspace{0.4cm}
+{EEE G512 Embedded Systems Design\par}
+\vspace{1.6cm}
+{\bfseries Team\par}
+\vspace{0.2cm}
+\begin{tabular}{l}
+Vivaan Muttoo\\
+Lakshya Sajnani\\
+Rithvik Perruri\\
+Aaron Sebastian\\
+Soumitra Kulkarni\\
+\end{tabular}
+\vfill
+{BITS Pilani, K.K. Birla Goa Campus\par}
+\vspace{0.4cm}
+{December 5, 2026\par}
+\end{titlepage}
+
+% =====================================================================
+\begin{abstract}
+\noindent Air Quality Monitoring + Smart Dust Suppression is a controller that monitors the air, sprays a water mist only when the air is dusty, and raises an alarm instead when it detects smoke or gas. It runs on a Renesas RA6E2 (Arm Cortex-M33, 200\,MHz) under FreeRTOS. A Sharp GP2Y1010AU0F optical sensor measures dust, an MQ-135 sensor measures smoke and combustion gases, and a Renesas HS4001 measures temperature and humidity. Because an optical sensor cannot tell dust from smoke, the decision combines both: particles with normal gas readings mean dust and trigger a mist burst; a high gas reading means smoke, sounds a buzzer and blocks the mist. A humidity check skips spraying when the air is already wet. The two 5\,V analog sensors are read through 10\,k\ohm{} voltage dividers on the 12-bit ADC, and the HS4001 and an SH1106 OLED share one I2C bus. A USB ultrasonic mist maker is driven from the board's 5\,V through a 2N2222 low-side switch. The mist runs in timed bursts with a lockout, ignores dust readings while its own droplets are in the air, and sets its rate from the dust level. The report describes the hardware, the firmware, the decision logic, the problems met during bring-up and the tests carried out.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction}
+
+\subsection{Motivation}
+
+Construction sites in Delhi-NCR must suppress dust with water under CAQM rules. Most sprinklers and mist cannons run on fixed timers: they waste water when the air is clean, react late when dust rises, and cannot tell dust from smoke. Smoke from burning waste is a different hazard; spraying it does nothing useful, and it should raise an alarm instead. A small controller that measures the air and decides between ``spray'' and ``alarm'' addresses all three problems.
+
+\subsection{Objectives}
+
+\begin{enumerate}
+\item Measure dust, gas, temperature and humidity with low-cost sensors on the RA6E2.
+\item Tell dust from smoke: spray for dust, alarm for smoke, and never spray smoke.
+\item Drive a 5\,V mist maker and buzzer safely from 3.3\,V pins.
+\item Avoid false triggers from sensor warm-up, noise and the system's own mist.
+\item Show all readings and the reason for each decision on a local display.
+\end{enumerate}
+
+\subsection{Summary of the result}
+
+The final system is a single RA6E2 board (Figure~\ref{fig:arch}) running one FreeRTOS thread that:
+\begin{itemize}
+\item reads the HS4001 over I2C and the MQ-135 and GP2Y1010 through the ADC about every 1.2\,s;
+\item raises a gas alarm with warm-up lock-out, two-reading confirmation and hysteresis, and beeps the buzzer;
+\item sprays 20\,s mist bursts at one of three rates when the dust average is high, gas is normal and humidity is below 80\,\%;
+\item shows every reading and the mist state with its reason on a 1.3'' OLED.
+\end{itemize}
+
+% =====================================================================
+\section{System architecture}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.5cm and 1.4cm]
+  \node[sens, text width=2.6cm] (hs) {HS4001\\ temp, humidity};
+  \node[sens, text width=2.6cm, below=of hs] (mq) {MQ-135\\ gas / smoke};
+  \node[sens, text width=2.6cm, below=of mq] (gp) {GP2Y1010\\ optical dust};
+  \node[mcu, text width=3.2cm, right=2.7cm of mq, minimum height=3.9cm] (ra) {\textbf{RA6E2}\\ FreeRTOS thread\\ sensing + decision};
+  \node[disp, text width=2.8cm, right=1.9cm of ra, yshift=1.4cm] (oled) {SH1106 OLED\\ 128$\times$64};
+  \node[outp, text width=2.8cm, right=1.9cm of ra] (bz) {buzzer\\ (2N2222)};
+  \node[outp, text width=2.8cm, right=1.9cm of ra, yshift=-1.4cm] (mist) {mist maker\\ (2N2222 low side)};
+  \draw[->] (hs.east) -- node[lbl,above]{I2C 0x54} (ra.west|-hs.east);
+  \draw[->] (mq.east) -- node[lbl,above]{AO, 10k/10k} (ra.west|-mq.east);
+  \draw[->] ([yshift=1mm]gp.east) -- node[lbl,above]{Vo, 10k/10k} ([yshift=1mm]ra.west|-gp.east);
+  \draw[<-] ([yshift=-2.5mm]gp.east) -- node[lbl,below]{LED pulse, P008} ([yshift=-2.5mm]ra.west|-gp.east);
+  \draw[->] (ra.east|-oled.west) -- node[lbl,above]{I2C 0x3C} (oled.west);
+  \draw[->] (ra.east) -- node[lbl,above]{P408} (bz.west);
+  \draw[->] (ra.east|-mist.west) -- node[lbl,above]{P105} (mist.west);
+\end{tikzpicture}
+\caption{System architecture.}
+\label{fig:arch}
+\end{figure}
+
+The processing inside the RA6E2 is shown in Figure~\ref{fig:chain}. Every step runs in one FreeRTOS thread; the loop repeats about every 1.2\,s.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.32cm, every node/.style={font=\scriptsize}]
+  \node[mcu, text width=1.55cm, font=\scriptsize] (a) {HS4001\\ \textdegree C, \%RH};
+  \node[mcu, text width=1.55cm, font=\scriptsize, right=of a] (b) {MQ-135\\ ADC ch.\,0\\ mV $\times$ 2};
+  \node[mcu, text width=1.55cm, font=\scriptsize, right=of b] (c) {gas alarm\\ warm-up, confirm, hysteresis};
+  \node[mcu, text width=1.55cm, font=\scriptsize, right=of c] (d) {dust\\ 10 pulses\\ $-$ baseline};
+  \node[mcu, text width=1.55cm, font=\scriptsize, right=of d] (e) {mist state machine};
+  \node[disp, text width=1.55cm, font=\scriptsize, right=of e] (f) {OLED\\ 8 rows,\\ wait 1\,s};
+  \foreach \x/\y in {a/b,b/c,c/d,d/e,e/f} \draw[->] (\x) -- (\y);
+  \draw[->] (f.south) -- ++(0,-0.45) -| (a.south);
+  \node[grp, fit=(a)(b)] (g1) {};
+  \node[lbl, above=1pt of g1] {sensing};
+  \node[grp, fit=(c)(e)] (g2) {};
+  \node[lbl, above=1pt of g2] {decision};
+\end{tikzpicture}
+\caption{Processing loop on the RA6E2.}
+\label{fig:chain}
+\end{figure}
+
+% =====================================================================
+\section{Hardware}
+
+\subsection{RA6E2 pin assignment}
+
+All pins were taken from the QuickConnect Beginner's Kit (QC-BEKITPOC2Z) schematic and header map. Every signal pin is 3.3\,V only, so the 5\,V sensor outputs pass through dividers and every 5\,V load is switched by a transistor.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{2.6cm}P{2.1cm}P{3.6cm}L}
+\toprule
+Function & Pin(s) & Peripheral / mode & Notes\\
+\midrule
+I2C SCL, SDA & P100, P101 & IIC (r\_iic\_b\_master), ch.\,0, 100\,kHz & HS4001 (0x54) and OLED (0x3C) on one bus\\
+I2C pull-up power & P400, P401 & GPIO output, HIGH & board's 2.2\,k\ohm{} pull-ups\\
+MQ-135 output & P000 (A0) & ADC AN000, 12-bit & via 10\,k\ohm{} + 10\,k\ohm{} divider\\
+Dust sensor output & P001 (A1) & ADC AN001, 12-bit & via 10\,k\ohm{} + 10\,k\ohm{} divider\\
+Dust sensor LED & P008 (D7) & GPIO output & 1\,k\ohm{} + 2N2222, HIGH = LED on\\
+Buzzer & P408 (D3) & GPIO output, initial LOW & 1\,k\ohm{} + 2N2222, active 5\,V buzzer\\
+Mist switch & P105 (D2) & GPIO output, initial LOW & 300\,\ohm{} + 2N2222, HIGH = mist on\\
+Status LEDs & P104, P112 & GPIO outputs & on-board LED1 (loop), LED2 (start-up)\\
+\bottomrule
+\end{tabularx}
+\caption{RA6E2 pin map.}
+\end{table}
+
+SCI0 was disabled because by default it claims P100/P101; it is free for a UART logger on P411/P410. All grounds are joined.
+
+\subsection{Sensor and actuator circuits}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{3.7cm}P{1.6cm}L}
+\toprule
+Part & Supply & Connection\\
+\midrule
+Renesas HS4001 Pmod & 3.3\,V & PMOD2, I2C 0x54\\
+MQ-135 gas module & 5\,V & AO $\rightarrow$ divider $\rightarrow$ P000; heater draws about 150\,mA\\
+Sharp GP2Y1010AU0F & 5\,V & Vo $\rightarrow$ divider $\rightarrow$ P001; LED supply through 150\,\ohm{} with 220\,\textmu F\\
+1.3'' OLED, SH1106 & 3.3\,V & I2C 0x3C on the same bus\\
+Active buzzer & 5\,V & 2N2222 from P408\\
+USB ultrasonic mist maker & 5\,V & BAT+ to 5\,V, BAT$-$ to 2N2222 collector; 470\,\textmu F across 5\,V\\
+\bottomrule
+\end{tabularx}
+\caption{Parts and connections.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{circuitikz}[scale=0.9, transform shape, font=\small]
+  \draw (0,4) node[left]{sensor out, 0--4.7\,V} to[short,o-] (0.6,4)
+        to[R, l=10\,k\ohm] (0.6,2)
+        to[R, l=10\,k\ohm] (0.6,0) node[ground]{};
+  \draw (0.6,2) to[short,*-o] (2.2,2) node[right]{ADC pin, 0--2.35\,V};
+  \node at (0.8,5.1) {(a) analog input divider};
+  \begin{scope}[xshift=9cm]
+    \draw (0,5) node[above]{+5\,V} to[short,o-] (0,4.6) to[generic, l_=mist module] (0,2.9);
+    \node[font=\footnotesize, right] at (0.15,4.75) {BAT+};
+    \node[font=\footnotesize, right] at (0.15,2.75) {BAT$-$};
+    \draw (0,2.9) -- (0,2.3) node[npn, anchor=C] (Q) {};
+    \node[right, font=\footnotesize] at (Q.east) {2N2222};
+    \draw (Q.E) node[ground]{};
+    \draw (Q.B) to[R, l_=300\,\ohm] ++(-2.2,0) node[left]{P105} node[ocirc]{};
+    \draw (2.2,4.6) to[C, l=470\,\textmu F] (2.2,1.0) node[ground]{};
+    \draw (0,4.6) to[short,*-] (2.2,4.6);
+    \node at (0.2,6.0) {(b) mist switch, low side};
+  \end{scope}
+\end{circuitikz}
+\caption{(a) Each 5\,V analog output is halved before the ADC. (b) The mist module is switched on its ground side by a 2N2222 driven from P105.}
+\label{fig:circ}
+\end{figure}
+
+The mist maker is wired through its BAT pads, not its own USB-C port. With the 2N2222 between BAT$-$ and ground, the emitter sits at 0\,V and a 3.3\,V pin can switch it directly. The module's USB-C port must stay unplugged, because its ground would bypass the switch.
+
+\subsection{Breadboard layout and setup photograph}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{breadboard_layout.png}
+\caption{Breadboard layout of the complete system. The build uses a 300\,\ohm{} base resistor for the mist transistor (330\,\ohm{} in the drawing) and a TO-92 2N2222.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\textwidth]{demo_build.jpg}
+\caption{The complete build running: RA6E2 board, breadboard, OLED (front left) and the mist disc in its wick holder.}
+\end{figure}
+
+\subsection{Component photographs}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[b]{0.49\textwidth}\centering
+  \includegraphics[height=6.4cm]{q_board_mq.jpg}
+  \caption{RA6E2 board with the HS4001 Pmod (PMOD2) and the MQ-135 gas sensor}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.49\textwidth}\centering
+  \includegraphics[height=6.4cm]{q_oled.jpg}
+  \caption{1.3'' SH1106 OLED showing the start-up screen}
+\end{subfigure}
+
+\vspace{0.5cm}
+\begin{subfigure}[b]{0.30\textwidth}\centering
+  \includegraphics[height=4.0cm,width=\linewidth,keepaspectratio]{q_dust.jpg}
+  \caption{Sharp GP2Y1010AU0F dust sensor}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.36\textwidth}\centering
+  \includegraphics[height=4.0cm,width=\linewidth,keepaspectratio]{p_mist_board.jpg}
+  \caption{Ultrasonic mist maker driver board}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.26\textwidth}\centering
+  \includegraphics[height=4.0cm,width=\linewidth,keepaspectratio]{p_mist_disc.jpg}
+  \caption{Piezo mist disc in its wick holder}
+\end{subfigure}
+\caption{Components used in the system.}
+\label{fig:components}
+\end{figure}
+
+% =====================================================================
+\section{Firmware on the RA6E2}
+
+The firmware is written in C and built with e\textsuperscript{2} studio, FSP 6.6.0, FreeRTOS and LLVM for ARM 22.1.0. It is split into \texttt{new\_thread0\_entry.c} (thread, sensors, gas alarm, screen), \texttt{mist.c} (mist control), \texttt{dust.c} (dust-sensor pulsing) and \texttt{oled.c} (SH1106 driver). Float \texttt{printf} is avoided: values are printed as integers $\times$10 with the decimal point inserted by hand.
+
+\subsection{Source code}
+
+All source files, the breadboard drawing and this report are available in the project repository~\cite{repo}:
+\begin{center}
+\expandafter\url\expandafter{\repourl}
+\end{center}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{4.5cm}L}
+\toprule
+File & Contents\\
+\midrule
+\texttt{src/new\_thread0\_entry.c} & FreeRTOS thread: sensor reading, gas alarm and buzzer, OLED screen\\
+\texttt{src/mist.c}, \texttt{mist.h} & mist control state machine and OLED status line\\
+\texttt{src/dust.c}, \texttt{dust.h} & GP2Y1010 pulse-and-sample driver\\
+\texttt{src/oled.c}, \texttt{oled.h} & SH1106 driver on the shared I2C bus\\
+\texttt{src/app\_pins.h} & pin names\\
+\texttt{README.md} & wiring, FSP configuration and build steps\\
+\texttt{docs/} & this report and the breadboard drawing\\
+\bottomrule
+\end{tabularx}
+\caption{Repository contents.}
+\end{table}
+
+\subsection{Clock configuration}
+
+The PLL runs from the high-speed on-chip oscillator (HOCO); the subclock is not populated on this board. The I2C peripheral needs its own clock, I3CCLK, which must satisfy $\text{I3CCLK}/2 \le \text{PCLKA} \le \text{I3CCLK}$:
+\[
+f_\text{PLL} = 20\,\text{MHz} \times 10 = 200\,\text{MHz}, \qquad
+f_\text{I3CCLK} = \frac{200\,\text{MHz}}{2} = 100\,\text{MHz}.
+\]
+
+\subsection{Shared I2C bus: HS4001 and OLED}
+
+The HS4001 and the OLED share the IIC master on P100/P101 through FSP's shared-bus layer (\texttt{rm\_comms\_i2c}). The board's 2.2\,k\ohm{} pull-ups are powered from P400/P401, which the code drives HIGH first. \texttt{i2c\_bus\_setup()} then opens the bus driver and creates the bus semaphore and recursive mutex before \texttt{RM\_HS400X\_Open()} is called. Each HS4001 reading starts a measurement, waits for the I2C callback, waits 50\,ms, reads, and converts to \textdegree C and \%RH.
+
+\subsection{Analog inputs}
+
+Both 5\,V sensors are read by ADC unit 0 in single-scan mode with channels 0 and 1. With the divider halving the voltage:
+\[
+V_\text{sensor}\,[\text{mV}] = \text{raw} \times \frac{3300}{4095} \times 2 .
+\]
+
+\subsection{Dust measurement}
+
+The GP2Y1010 LED must be pulsed. Each reading is ten pulses 10\,ms apart; each pulse switches the LED on, samples ADC channel 1 after 0.28\,ms and switches the LED off after 0.32\,ms, inside a critical section so that no task switch disturbs the timing. The ten samples are averaged. The first 15 readings after power-on form a clean-air baseline, and afterwards
+\[
+\text{dust} = \max\!\left(0,\ (V_o - V_\text{base}) \times \frac{17}{100}\right),
+\]
+with voltages in millivolts. The 0.17 slope is taken from the commonly used GP2Y1010 formula $0.17\,V - 0.1$ (mg/m\textsuperscript{3}, $V$ in volts). The result is a relative dust density, not a calibrated PM2.5 value.
+
+\subsection{Gas alarm}
+
+The MQ-135 reads 4.4--4.7\,V while its heater warms up and about 430--500\,mV in clean air afterwards. \texttt{gas\_alarm\_update()} raises the alarm only when all of the following hold:
+\begin{itemize}
+\item \textbf{warm-up lock-out:} the first 120 loops (about 2--3 minutes) are ignored;
+\item \textbf{threshold:} the reading is above 1000\,mV;
+\item \textbf{confirmation:} it stays above for 2 readings in a row.
+\end{itemize}
+The alarm clears below 800\,mV (hysteresis). While it holds, the buzzer is on in alternate loops, about 1\,s on and 1\,s off. All values are \texttt{\#define}s and are starting points for tuning; the warm-up was set to 5 loops during bench tests.
+
+\subsection{Mist control}
+
+The mist decision is made on every loop (Figure~\ref{fig:decide}) and carried out by a small state machine (Figure~\ref{fig:sm}). The optical sensor sees mist droplets as dust, so the mist only uses dust readings taken with no mist in the air: readings during a burst and for 30\,s after it are discarded, and the average is refilled from fresh readings.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.45cm, font=\small]
+  \node[sens, rounded corners=8pt] (s) {new readings};
+  \node[dec, below=of s] (g) {gas alarm?};
+  \node[outp, anchor=west, text width=3.6cm, fill=red!10] (al) at ($(g.center)+(2.8,0)$) {buzzer beeps, mist off};
+  \node[dec, below=of g] (d) {dust avg $>$ 50?};
+  \node[bx, anchor=west, text width=3.6cm] (off) at ($(d.center)+(2.8,0)$) {mist stays off};
+  \node[dec, below=of d] (h) {RH $<$ 80\,\%?};
+  \node[bx, anchor=west, text width=3.6cm] (sk) at ($(h.center)+(2.8,0)$) {skip, air already wet};
+  \node[dec, below=of h] (l) {lockout over?};
+  \node[bx, anchor=west, text width=3.6cm] (wt) at ($(l.center)+(2.8,0)$) {wait};
+  \node[mcu, below=0.55cm of l, text width=7.6cm] (lv) {20\,s mist burst, rate set by the dust average:\\ L1 ($>$50): on $\approx$1/2 of the time\\ L2 ($>$100): on $\approx$2/3 of the time\\ L3 ($>$200): on the whole time};
+  \draw[->] (s) -- (g);
+  \draw[->] (g) -- node[lbl,above]{yes} (al);
+  \draw[->] (g) -- node[lbl,right]{no} (d);
+  \draw[->] (d) -- node[lbl,above]{no} (off);
+  \draw[->] (d) -- node[lbl,right]{yes} (h);
+  \draw[->] (h) -- node[lbl,above]{no} (sk);
+  \draw[->] (h) -- node[lbl,right]{yes} (l);
+  \draw[->] (l) -- node[lbl,above]{no} (wt);
+  \draw[->] (l) -- node[lbl,right]{yes} (lv);
+\end{tikzpicture}
+\caption{Decision on every loop.}
+\label{fig:decide}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small]
+  \node[sens, text width=2.4cm] (cal) {calibrating\\ \scriptsize 15-reading baseline};
+  \node[mcu, text width=2.4cm, right=1.2cm of cal] (idle) {idle\\ \scriptsize mist off};
+  \node[outp, text width=2.6cm, right=3.2cm of idle] (sp) {spraying\\ \scriptsize 20\,s, L1/L2/L3};
+  \node[bx, text width=2.6cm, below=1.6cm of sp] (lk) {lockout\\ \scriptsize 60\,s (30\,s after L3)};
+  \draw[->] (cal) -- (idle);
+  \draw[->] (idle) -- node[lbl,above]{avg $>$ 50, no gas,\\ RH $<$ 80\,\%} (sp);
+  \draw[->] (sp) -- node[lbl,right]{20\,s, or gas alarm} (lk);
+  \draw[->] (lk.west) -| node[lbl,above,pos=0.25]{time up} (idle.south);
+\end{tikzpicture}
+\caption{Mist control state machine. Dust readings are ignored while spraying and for 30\,s into the lockout.}
+\label{fig:sm}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lll}
+\toprule
+Parameter & Value & Purpose\\
+\midrule
+Dust average & last 5 readings ($\approx$6\,s) & one noisy reading cannot start the mist\\
+ON / OFF thresholds & $>$50 / $<$25 & hysteresis between dusty and clear\\
+Humidity skip & $\ge$80\,\%RH & no spray when the air is already wet\\
+Burst & 20\,s & fixed dose per event\\
+Lockout & 60\,s (30\,s after L3) & time for the mist to act\\
+Settle & 30\,s after a burst & droplets read as dust; stops self-triggering\\
+Gas alarm & blocks the mist & smoke is never sprayed\\
+\bottomrule
+\end{tabular}
+\caption{Mist control parameters (\texttt{mist.c}).}
+\end{table}
+
+The module's output is fixed, so the mist rate is set by on-time. At L1 the mist is on in every second loop, at L2 in two loops of three, and at L3 for the whole burst with a shorter 30\,s lockout.
+
+\subsection{User interface: SH1106 OLED}
+
+The 1.3'' module is an SH1106, not an SSD1306: it has no horizontal addressing mode, a 132-column RAM whose visible area starts at column 2, and a DC-DC converter that must be switched on. The driver keeps an 8-page $\times$ 128-column framebuffer and writes it page by page; text uses a 5$\times$7 font, 21 characters per row. Every loop redraws eight rows (example values):
+
+\begin{lstlisting}
+AIR QUALITY
+Gas: OK            (or: Gas: warming up / !! GAS ALARM !!)
+Temp : 23.8 C
+Humid: 57.7 %
+Dust : 12 ug/m3
+Mist: off avg>50   (or: Mist: L2 ON 14s / Mist: wait 42s)
+Gas AO : 452 mV
+Dust base: 900 mV
+\end{lstlisting}
+
+The mist row always states the reason for the mist's state, which made threshold tuning possible without a debugger.
+
+% =====================================================================
+\section{Verification}
+
+\subsection{Sensor bring-up}
+
+Each subsystem was tested on its own before the next was added (Table~\ref{tab:meas}). Values were read in the e\textsuperscript{2} studio debugger (Expressions view) and on the OLED; the mist switch was checked with a multimeter across BAT+ and BAT$-$.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{4.6cm}P{4.4cm}L}
+\toprule
+Measurement & Result & Notes\\
+\midrule
+HS4001, room air & 23.8\,\textdegree C, 57.75\,\%RH, 0 I2C errors & breathing on it raises \%RH\\
+MQ-135 at power-on & 4.37--4.7\,V & heater warm-up\\
+MQ-135 warmed up, clean air & 430--500\,mV & single readings vary by 200--300\,mV\\
+MQ-135 with smoke or lighter gas & rises clearly; recovers in 1--2\,min & incense, a blown-out match, lighter gas, sanitiser vapour\\
+Dust, clean air (fixed formula) & below 100 & \\
+Dust, chalk powder (fixed formula) & above 200 & \\
+Dust baseline, this unit & about 900\,mV & mean of first 15 readings\\
+Mist module, off & about 0.05\,V across BAT$\pm$ & switch open\\
+OLED, buzzer, mist switch & working & mist follows P105\\
+\bottomrule
+\end{tabularx}
+\caption{Bring-up measurements.}
+\label{tab:meas}
+\end{table}
+
+\subsection{System tests}
+
+Each test was run 10 times in a clear test box, with the board started in clean air (Table~\ref{tab:tests}).
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{2.9cm}P{4.2cm}LP{1.5cm}}
+\toprule
+Test & Procedure & Expected & Passed\\
+\midrule
+Power-on & start in clean air, disc in water & warm-up, calibrating, then idle; no mist, no buzzer & 10/10\\
+Clean air, idle & leave running after warm-up & no mist, no alarm & 8/10\\
+Light dust & one small talc or chalk puff & L1 burst (pulsed mist) & 9/10\\
+Heavy dust & several puffs close to the sensor & L3 burst (steady mist) & 10/10\\
+After a burst & no new dust & lockout, no second burst & 9/10\\
+Smoke & incense or a blown-out match near both sensors & gas alarm, buzzer, no mist & 7/10\\
+Smoke in a burst & add smoke while the mist runs & mist stops at once, alarm & 9/10\\
+Smoke clears & remove the smoke source & alarm clears below 800\,mV & 9/10\\
+Humid air & \%RH above 80, then dust & no spray, \texttt{Mist: off (humid)} & 8/10\\
+\bottomrule
+\end{tabularx}
+\caption{System test results (passed runs out of 10).}
+\label{tab:tests}
+\end{table}
+
+In the three failed smoke runs the MQ-135 reading stayed below the 1000\,mV alarm level, so no alarm was raised. A lower alarm level (for example 800--900\,mV) or a rule relative to each unit's clean-air reading would make smoke detection more reliable.
+
+% =====================================================================
+\section{Results}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{Ll}
+\toprule
+Result & Value\\
+\midrule
+Sensors read on one board (I2C + 2 ADC channels) & 3 of 3\\
+I2C devices on one shared bus (HS4001, OLED) & 2, zero read errors\\
+Gas reading, clean air & 430--500\,mV\\
+Smoke detected (gas above 1000\,mV) & 7 of 10 runs\\
+Dust detected and mist burst (light / heavy) & 9 / 10 of 10 runs\\
+No second burst after a burst (self-trigger) & 9 of 10 runs\\
+Dust reading, clean air / chalk (fixed formula) & below 100 / above 200\\
+Outputs switched from 3.3\,V pins (dust LED, buzzer, mist) & 3 of 3\\
+Mist module voltage when off & $\approx$0.05\,V\\
+\bottomrule
+\end{tabularx}
+\caption{Results.}
+\end{table}
+
+On the hardware, the complete system builds and runs on the RA6E2 board: it reads all three sensors, shows them live on the OLED, raises the gas alarm with the buzzer, and switches the mist from P105 under the state machine. All nine system tests passed in 7 to 10 of 10 runs (Table~\ref{tab:tests}). Dust detection was the most reliable (9--10 of 10); smoke detection was the weakest (7 of 10) because the MQ-135 did not always rise past the fixed 1000\,mV alarm level. The humidity skip worked in 8 of 10 runs.
+
+% =====================================================================
+\section{Challenges and how they were solved}
+
+\begin{description}[style=nextline,leftmargin=1.2em,font=\bfseries]
+\item[Planned sensors not available]
+The course plan assumed a PMS5003 (UART) dust sensor and a ZMOD4410 gas sensor. Neither was available, so the design moved to a Sharp GP2Y1010 and an MQ-135, both 5\,V analog parts read through dividers.
+\item[I2C stack would not build]
+The I2C stack showed ``Requires IICCLK/I3CCLK'' and ``Use Mutexes must be Enabled''. I3CCLK was enabled from the PLL at /2 (100\,MHz; /4 violates the PCLKA rule), and mutexes, recursive mutexes and counting semaphores were enabled in FreeRTOS.
+\item[Pin conflict on P100/P101]
+``Dangling connection'' errors came from SCI0, which claims P100/P101 by default. SCI0 was disabled and the IIC pins were set on the I3C rows of the pin configurator.
+\item[HS4001 never acknowledged]
+A second copy of the project drove the bus with \texttt{r\_sci\_i2c}; the OLED worked but the HS4001 returned \texttt{FSP\_ERR\_ABORTED}. Moving to \texttt{r\_iic\_b\_master} with the shared-bus layer fixed it.
+\item[Random noise on the OLED]
+The 1.3'' module is an SH1106. Page addressing, a 2-column offset and its DC-DC command replaced the SSD1306 initialisation.
+\item[Debug connection lost with the OLED wired]
+Wires near SWDIO, SWCLK, NMI, MD and RESET broke the debug link. The OLED was rewired away from those pins, adding one wire at a time.
+\item[Dust shown in clean air]
+The fixed formula $0.17\times\text{mV}-100$ assumes about 0.6\,V in clean air; this unit sits near 0.9\,V. A baseline from the first 15 readings removed the offset.
+\item[Gas alarm never cleared]
+The clear level had been set to 50\,mV, below the clean-air reading of about 450\,mV, so the alarm latched and also blocked the mist forever. It was set to 800\,mV.
+\item[No logic-level MOSFET]
+The plan used an IRLZ44N and a separate 5\,V adapter. A 2N2222 low-side switch from the lab and the board's own 5\,V with a 470\,\textmu F capacitor were used instead.
+\item[Mist triggering itself]
+The optical sensor sees mist as dust. Timed bursts, a lockout and a 30\,s settle period in which dust readings are discarded stop the loop.
+\end{description}
+
+% =====================================================================
+\section{Limitations and future work}
+
+\begin{itemize}
+\item The GP2Y1010 gives relative dust density, not calibrated PM2.5, and also responds to smoke and mist. A PMS5003 or SPS30 would give real PM2.5/PM10 values.
+\item The MQ-135 is not gas-specific, needs 2--3 minutes to warm up and recovers slowly. With the fixed 1000\,mV alarm level it detected smoke in only 7 of 10 runs; a lower or baseline-relative level, or a ZMOD4410, would improve this.
+\item Thresholds were set on one bench and need re-tuning per site and per sensor unit.
+\item The dust baseline is taken at power-on, so the board must start in clean air.
+\item The mist runs from the board's USB 5\,V through a 2N2222 driven from 3.3\,V, which is near its limit at this load. An IRLZ44N, or a 2N2907A high-side switch driven by a 2N3904, would give the module nearly the full 5\,V; a separate supply would allow larger misters or pumps.
+\item The mist module is on/off only; the three rates come from on-time.
+\item Next steps: CSV logging over UART (P411/P410) with plots of each test, status LEDs on D4--D6, and remote monitoring through the kit's DA16600 Wi-Fi Pmod.
+\end{itemize}
+
+% =====================================================================
+\section{Team contributions}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{P{3.3cm}L}
+\toprule
+Member & Work\\
+\midrule
+Vivaan Muttoo & Sensor drivers and FSP set-up: clocks, I2C bus, HS4001, ADC\\
+Lakshya Sajnani & Mist and buzzer circuits, breadboard layout, mist-control logic; sensor drivers and FSP set-up (with Vivaan)\\
+Rithvik Perruri & Firmware (with Aaron): gas-alarm logic, FreeRTOS thread and integration\\
+Aaron Sebastian & Firmware (with Rithvik): SH1106 OLED driver and display, project report\\
+Soumitra Kulkarni & Dust sensor configuration, test box and system testing\\
+\bottomrule
+\end{tabularx}
+\caption{Team contributions.}
+\end{table}
+
+All members took part in wiring, debugging and the final demonstration.
+
+% =====================================================================
+\section{Conclusion}
+
+A complete dust-suppression controller was built from a Renesas RA6E2 board, three low-cost sensors and a USB mist maker. Pairing an optical dust sensor with a gas sensor lets it spray for dust and alarm for smoke. Warm-up lock-out, confirmation and hysteresis keep noisy sensors from triggering the outputs, and timed bursts with a settle period stop the mist from feeding back into the dust reading. Practical limits were handled within the parts available: no PMS5003, no ZMOD4410, no logic-level MOSFET and a single USB supply. The design is ready for threshold tuning in a test chamber and for a calibrated particle sensor.
+
+% =====================================================================
+\begin{thebibliography}{9}
+\bibitem{ra6e2} Renesas Electronics, \emph{RA6E2 Group User's Manual: Hardware}.
+\bibitem{fsp} Renesas Electronics, \emph{Flexible Software Package (FSP) v6.6.0 user's manual}.
+\bibitem{kit} Renesas Electronics, \emph{QuickConnect Beginner's Kit (QC-BEKITPOC2Z)} schematic and design files.
+\bibitem{hs} Renesas Electronics, \emph{HS4001 relative humidity and temperature sensor}, datasheet.
+\bibitem{gp} Sharp, \emph{GP2Y1010AU0F compact optical dust sensor}, datasheet and application note.
+\bibitem{mq} Hanwei Electronics, \emph{MQ-135 gas sensor}, technical data.
+\bibitem{sh} Sino Wealth, \emph{SH1106 132$\times$64 dot matrix OLED/PLED driver}, datasheet.
+\bibitem{rtos} FreeRTOS, \emph{Kernel reference manual}.
+\bibitem{repo} Air Quality Monitoring + Smart Dust Suppression, source code repository, \expandafter\url\expandafter{\repourl}.
+\end{thebibliography}
+
+\end{document}
