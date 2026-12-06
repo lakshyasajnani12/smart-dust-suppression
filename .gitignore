@@ -1,0 +1,29 @@
+# e2 studio / build output
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.map
+*.srec
+*.hex
+*.bin
+.metadata/
+.settings/
+RemoteSystemsTempFiles/
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.fls
+*.fdb_latexmk
+*.xdv
+*.synctex.gz
+
+# OS
+.DS_Store
+Thumbs.db
