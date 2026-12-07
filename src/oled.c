@@ -1,24 +1,42 @@
+/*
+ * oled.c - SH1106 driver for the 1.3" 128x64 I2C OLED.
+ *
+ * I2C: device g_comms_i2c_device1 (rm_comms_i2c), 7-bit address 0x3C, on the
+ * same shared bus (r_iic_b_master, channel 0, 100 kHz, P100/P101) as the
+ * HS4001. The shared-bus layer serialises access between the two devices.
+ *
+ * SH1106 vs the common SSD1306: no horizontal addressing mode, so the screen
+ * is written one page (8 pixel rows) at a time; its RAM is 132 columns wide
+ * and the visible 128 start at column 2; and its DC-DC converter must be
+ * switched on by command.
+ *
+ * Every I2C message starts with a control byte: 0x00 = commands follow,
+ * 0x40 = display data follows.
+ */
 #include <string.h>
 #include <stdbool.h>
 #include "oled.h"
 #include "new_thread0.h"
 
-#define OLED_W      128
-#define OLED_PAGES  8
-#define OLED_COLS   21
-#define COL_OFFSET  2      /* SH1106 */
+#define OLED_W      128    /* visible columns                         */
+#define OLED_PAGES  8      /* 64 rows / 8 rows per page               */
+#define OLED_COLS   21     /* characters per row: 21 x 6 px = 126 px  */
+#define COL_OFFSET  2      /* SH1106: visible area starts at column 2 */
 
-static uint8_t fb[OLED_PAGES][OLED_W];
-static uint8_t tx[1 + OLED_W];
-static volatile bool done = false;
-volatile int g_oled_errors = 0;
+static uint8_t fb[OLED_PAGES][OLED_W];   /* framebuffer, one byte = 8 vertical pixels */
+static uint8_t tx[1 + OLED_W];           /* control byte 0x40 + one page of data      */
+static volatile bool done = false;       /* set by the I2C callback                   */
+volatile int g_oled_errors = 0;          /* failed I2C transfers, for the debugger    */
 
+/* I2C callback (set in the FSP configurator for g_comms_i2c_device1). */
 void oled_i2c_callback(rm_comms_callback_args_t *p_args)
 {
     if (p_args->event == RM_COMMS_EVENT_OPERATION_COMPLETE) { done = true; }
     else                                                    { g_oled_errors++; }
 }
 
+/* Send one I2C message and wait for the callback, at most ~100 ms.
+   vTaskDelay lets other tasks run while the transfer completes. */
 static void send(const uint8_t *buf, uint32_t len)
 {
     done = false;
@@ -26,13 +44,27 @@ static void send(const uint8_t *buf, uint32_t len)
     for (int i = 0; i < 100 && !done; i++) { vTaskDelay(pdMS_TO_TICKS(1)); }
 }
 
+/* SH1106 initialisation commands */
 static const uint8_t init_seq[] = {
-    0x00, 0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-    0xAD, 0x8B, 0xA1, 0xC8, 0xDA, 0x12, 0x81, 0xCF,
-    0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6, 0xAF
+    0x00,          /* control byte: commands follow                        */
+    0xAE,          /* display off while configuring                        */
+    0xD5, 0x80,    /* clock divide ratio / oscillator frequency            */
+    0xA8, 0x3F,    /* multiplex ratio: 64 rows                             */
+    0xD3, 0x00,    /* display offset 0                                     */
+    0x40,          /* display start line 0                                 */
+    0xAD, 0x8B,    /* SH1106 DC-DC converter on (panel stays dark without) */
+    0xA1, 0xC8,    /* segment remap + COM scan direction: text not mirrored */
+    0xDA, 0x12,    /* COM pins hardware configuration                      */
+    0x81, 0xCF,    /* contrast                                             */
+    0xD9, 0xF1,    /* pre-charge period                                    */
+    0xDB, 0x40,    /* VCOMH deselect level                                 */
+    0xA4,          /* display follows RAM contents                         */
+    0xA6,          /* normal (not inverted) display                        */
+    0xAF           /* display on                                           */
 };
 
-/* 5x7 font, ASCII 32..126 */
+/* Classic 5x7 font for ASCII 32..126: 5 bytes per character, one byte per
+   column, bit 0 = top pixel (matches the SH1106 page layout). */
 static const uint8_t font5x7[95][5] = {
  {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
  {0x14,0x7F,0x14,0x7F,0x14},{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},
@@ -70,6 +102,9 @@ static const uint8_t font5x7[95][5] = {
 
 void oled_clear(void) { memset(fb, 0, sizeof fb); }
 
+/* Draw one row of text (page 0-7) into the framebuffer. Each character is
+   5 font columns plus a 1-column gap; the row is padded with spaces and any
+   character outside ASCII 32..126 is shown as '?'. */
 void oled_print(uint8_t row, const char *text)
 {
     if (row >= OLED_PAGES) { return; }
@@ -87,22 +122,28 @@ void oled_print(uint8_t row, const char *text)
     fb[row][127] = 0;
 }
 
+/* Send the framebuffer to the panel: for each page, set the page address and
+   the start column (with the SH1106's 2-column offset), then send 128 data
+   bytes. */
 void oled_flush(void)
 {
     for (int p = 0; p < OLED_PAGES; p++)
     {
-        uint8_t cmd[] = { 0x00,
-                          (uint8_t) (0xB0 | p),
-                          (uint8_t) (0x00 | (COL_OFFSET & 0x0F)),
-                          (uint8_t) (0x10 | (COL_OFFSET >> 4)) };
+        uint8_t cmd[] = { 0x00,                                     /* commands follow    */
+                          (uint8_t) (0xB0 | p),                     /* page address 0-7   */
+                          (uint8_t) (0x00 | (COL_OFFSET & 0x0F)),   /* column, low nibble  */
+                          (uint8_t) (0x10 | (COL_OFFSET >> 4)) };   /* column, high nibble */
         send(cmd, sizeof cmd);
 
-        tx[0] = 0x40;
+        tx[0] = 0x40;                                               /* data follows       */
         memcpy(&tx[1], fb[p], OLED_W);
         send(tx, sizeof tx);
     }
 }
 
+/* Open the OLED's I2C device on the shared bus (the bus itself is opened
+   earlier by i2c_bus_setup() in new_thread0_entry.c), send the init
+   commands and clear the screen. */
 void oled_init(void)
 {
     RM_COMMS_I2C_Open(&g_comms_i2c_device1_ctrl, &g_comms_i2c_device1_cfg);
